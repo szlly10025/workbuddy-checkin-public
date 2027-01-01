@@ -1,0 +1,129 @@
+name: WorkBuddy 每日自动签到与成长中心
+
+# ─────────────────────────────────────────────────────────────
+#  WorkBuddy 云端自动领积分 · GitHub Actions 版（定档版）
+#  节奏（北京时间 UTC+8；Actions 的 cron 一律写 UTC）：
+#    04:00  每日主巡检（daily）—— 签到领 100 积分 + 领取礼物 + 派 Buddy 去旅行 + 任务/补登/盲盒
+#    12:00  8 小时复检（check）—— 先查状态；若今日已签且成长中心无可领取项（无遗漏）则直接跳过
+#    20:00  8 小时复检（check）—— 同上；有遗漏（如 Buddy 带回礼物、任务未领）才补做
+#  直到次日 04:00 主巡检，进入新的一天。
+#  凭据（长效令牌优先，适配客户端 5.6.2+）：
+#    WB_REFRESH_TOKEN — 长效令牌，每次运行先换取新鲜接口令牌（推荐）
+#    WB_ACCESS_TOKEN  — 短效接口令牌直通（兼容旧版）
+#  致谢：基于 tslshuli/workbuddy-checkin-public 与 88lin/workbuddy-auto-signin（MIT）
+# ─────────────────────────────────────────────────────────────
+
+on:
+  schedule:
+    # GitHub Actions cron = UTC；下面三条分别对应北京时间 次日 04:00 / 当日 12:00 / 当日 20:00
+    # ① 20:00 UTC = 次日 04:00 北京 → 每日主巡检（daily）
+    - cron: '0 20 * * *'
+    # ② 04:00 UTC = 12:00 北京 → 8 小时复检（check）
+    - cron: '0 4 * * *'
+    # ③ 12:00 UTC = 20:00 北京 → 8 小时复检（check）
+    - cron: '0 12 * * *'
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: '运行档位：daily=每日主巡检（签到+收礼+派旅行）；check=8小时复检（无遗漏自动跳过）'
+        required: false
+        default: daily
+        type: choice
+        options:
+          - daily
+          - check
+      check_only:
+        description: '仅查询状态，不执行领取和派旅行（只读）'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: workbuddy-checkin
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  checkin:
+    name: 执行签到与小小熊成长中心
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    env:
+      WB_REFRESH_TOKEN: ${{ secrets.WB_REFRESH_TOKEN }}
+      WB_ACCESS_TOKEN: ${{ secrets.WB_ACCESS_TOKEN }}
+      WB_DOMAIN: ${{ secrets.WB_DOMAIN }}
+      WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+      PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+      BARK_URL: ${{ secrets.BARK_URL }}
+      SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+      SUCCESS_NOTIFY: ${{ secrets.SUCCESS_NOTIFY }}
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 检查凭据是否已配置
+        run: |
+          if [ -n "$WB_REFRESH_TOKEN" ]; then
+            echo "✓ 凭据已配置：WB_REFRESH_TOKEN（长效令牌，推荐；内容不外显）"
+          elif [ -n "$WB_ACCESS_TOKEN" ]; then
+            echo "✓ 凭据已配置：WB_ACCESS_TOKEN（短效令牌直通；内容不外显）"
+          else
+            echo "::error::未配置凭据。请在仓库 Settings → Secrets and variables → Actions 添加「WB_REFRESH_TOKEN」。"
+            exit 1
+          fi
+          echo "✓ 接口域名：${WB_DOMAIN:-（默认 www.workbuddy.cn）}"
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 判定本次档位（每日 04:00 主巡检 / 8 小时复检）
+        id: slot
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            if [ "${{ github.event.schedule }}" = "0 20 * * *" ]; then
+              SLOT="daily"
+            else
+              SLOT="check"
+            fi
+          else
+            SLOT="${{ inputs.slot }}"
+            if [ -z "$SLOT" ]; then SLOT="daily"; fi
+          fi
+          if [ "$SLOT" = "daily" ]; then LABEL="每日主巡检"; else LABEL="8 小时复检"; fi
+          echo "slot=$SLOT" >> "$GITHUB_OUTPUT"
+          echo "label=$LABEL" >> "$GITHUB_OUTPUT"
+          echo "WB_SLOT=$SLOT" >> "$GITHUB_ENV"
+          echo "本次档位：$SLOT（$LABEL）"
+
+      - name: 生成推送配置（可选）
+        run: |
+          python scripts/gen_notify_config.py "$HOME/.workbuddy/scripts/notify_config.json"
+
+      - name: 环境自检（只读）
+        run: python scripts/workbuddy_checkin.py --diagnose
+
+      - name: 执行签到 + 成长中心（${{ steps.slot.outputs.label }}）
+        id: growth
+        run: |
+          ARGS=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.check_only }}" = "true" ]; then
+            ARGS="--check-only"
+          fi
+          set +e
+          python scripts/run_growth_ci.py $ARGS
+          rc=$?
+          set -e
+          echo "growth_exit_code=$rc" >> "$GITHUB_OUTPUT"
+          exit $rc
+
+      - name: 失败时终止任务（触发 GitHub 失败通知）
+        if: steps.growth.outcome != 'success'
+        run: |
+          echo "::error::签到或成长中心任务未成功（退出码 ${{ steps.growth.outputs.growth_exit_code }}），请查看上方日志与摘要"
+          exit 1
